@@ -34,9 +34,9 @@
 <addon id="repository.tvpirata" name="TV Pirata Repository" version="1.0.0" provider-name="tvpirata">
     <extension point="xbmc.addon.repository" name="TV Pirata Repository">
         <dir>
-            <info compressed="false">https://SEU_UTILIZADOR.github.io/tvpirata/zips/addons.xml</info>
-            <checksum>https://SEU_UTILIZADOR.github.io/tvpirata/zips/addons.xml.md5</checksum>
-            <datadir zip="true">https://SEU_UTILIZADOR.github.io/tvpirata/zips/</datadir>
+            <info compressed="false">https://sirfabiio.github.io/tvpirata/zips/addons.xml</info>
+            <checksum>https://sirfabiio.github.io/tvpirata/zips/addons.xml.md5</checksum>
+            <datadir zip="true">https://sirfabiio.github.io/tvpirata/zips/</datadir>
         </dir>
     </extension>
     <extension point="xbmc.addon.metadata">
