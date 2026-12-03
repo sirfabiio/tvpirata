@@ -1,0 +1,9 @@
+<settings>
+    <category label="General">
+        <setting id="base_url" type="text" label="Endereço do site" default="https://thedaddy.li/" />
+        <setting id="show_adult" type="bool" label="Show adult (18+) channels" default="false" />
+    </category>
+    <category label="Advanced">
+        <setting id="debug_log" type="bool" label="Enable Debug Logging" default="false" />
+    </category>
+</settings>
