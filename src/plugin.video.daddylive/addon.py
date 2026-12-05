@@ -404,13 +404,17 @@ def PlayStream(link, name=None):
     monitor = xbmc.Monitor()
     try:
         started = False
-        deadline = time.time() + 60
+        deadline = time.time() + 90      # time allowed until playback starts
+        idle_since = None
         while not monitor.abortRequested():
-            playing = player.isPlaying()
-            if playing:
-                started = True
-            elif started or time.time() > deadline:
-                break
+            if player.isPlaying():
+                started, idle_since = True, None
+            else:
+                # tolerate short gaps (buffering, stream switches): stop only after
+                # 8 s without playback once started, or if it never started
+                idle_since = idle_since or time.time()
+                if (started and time.time() - idle_since > 8) or (not started and time.time() > deadline):
+                    break
             if monitor.waitForAbort(1):
                 break
     finally:

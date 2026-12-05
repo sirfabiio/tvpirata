@@ -17,12 +17,18 @@ import zlib
 import struct
 import base64
 import threading
+from collections import OrderedDict
 from urllib.parse import urljoin, urlparse, urlencode, parse_qsl, urlunparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 TIMEOUT = 15
 RENEW_BEFORE = 50          # seconds before expiry
 DEFAULT_TTL = 120
+RANGE_PARTS = 4             # parallel range requests per segment
+FIRST_CHUNK = 256 * 1024    # first range; also tells the total size
+PREFETCH = 3                # newest segments fetched ahead when a playlist is served
+SEGMENT_CACHE = 8
+SEGMENT_WAIT = 30
 
 # ------------------------------------------------------------------ AES-CTR
 try:
@@ -301,6 +307,9 @@ class Stream(object):
         self.refresher = refresher
         self.renewals = 0
         self.last_request = time.time()
+        self.seg_lock = threading.Lock()
+        self.seg_cache = OrderedDict()
+        self.inflight = {}
         self._apply_source(src)
 
     def _apply_source(self, src):
@@ -356,8 +365,9 @@ class Stream(object):
         new = {k: v for k, v in self.params.items() if k in q or (playlist and self.token_api and k == 't')}
         return set_query(url, **new) if new else url
 
-    def get(self, url, playlist=False):
+    def get(self, url, playlist=False, extra_headers=None):
         """GET upstream with the current token; one retry after renewing on 401/403."""
+        headers = dict(self.headers, **(extra_headers or {}))
         if playlist:
             try:
                 self.ensure_token()
@@ -365,7 +375,7 @@ class Stream(object):
                 self.log('[proxy] early renewal failed: %s' % e)
         r = None
         for attempt in (0, 1):
-            r = self.session.get(self._upstream_url(url, playlist), headers=self.headers, timeout=TIMEOUT)
+            r = self.session.get(self._upstream_url(url, playlist), headers=headers, timeout=TIMEOUT)
             if r.status_code in (401, 403) and attempt == 0 and (self.token_api or self.refresher):
                 self.log('[proxy] %s on %s, renewing token' % (r.status_code, url))
                 try:
@@ -377,11 +387,101 @@ class Stream(object):
             return r
         return r
 
+    # -- segments: parallel ranged download + prefetch cache
+    def _download(self, url):
+        """Download a segment in RANGE_PARTS parallel ranges when the CDN allows it."""
+        first = self.get(url, extra_headers={'Range': 'bytes=0-%d' % (FIRST_CHUNK - 1)})
+        if first.status_code == 200:
+            return first.content
+        if first.status_code != 206:
+            raise IOError('upstream %s' % first.status_code)
+        m = re.search(r'/(\d+)\s*$', first.headers.get('Content-Range', ''))
+        total = int(m.group(1)) if m else len(first.content)
+        if total <= len(first.content):
+            return first.content
+        start = len(first.content)
+        step = -(-(total - start) // RANGE_PARTS)
+        ranges = [(a, min(total, a + step) - 1) for a in range(start, total, step)]
+        results = [None] * len(ranges)
+
+        def part(i):
+            a, b = ranges[i]
+            r = self.get(url, extra_headers={'Range': 'bytes=%d-%d' % (a, b)})
+            if r.status_code not in (200, 206):
+                raise IOError('range upstream %s' % r.status_code)
+            results[i] = r.content if r.status_code == 206 else r.content[a:b + 1]
+
+        threads = [threading.Thread(target=self._guard, args=(part, i, results)) for i in range(len(ranges))]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+        if any(not isinstance(x, bytes) for x in results):
+            raise IOError('ranged download failed: %r' % [x for x in results if not isinstance(x, bytes)][:1])
+        return first.content + b''.join(results)
+
+    @staticmethod
+    def _guard(fn, i, results):
+        try:
+            fn(i)
+        except Exception as e:
+            results[i] = e
+
+    def fetch_segment(self, url):
+        """Unwrapped TS for url: from the prefetch cache, an in-flight download, or now."""
+        with self.seg_lock:
+            if url in self.seg_cache:
+                return self.seg_cache[url]
+            ev = self.inflight.get(url)
+            owner = ev is None
+            if owner:
+                ev = self.inflight[url] = threading.Event()
+        if not owner:
+            ev.wait(SEGMENT_WAIT)
+            with self.seg_lock:
+                if url in self.seg_cache:
+                    return self.seg_cache[url]
+            return self.fetch_segment_now(url)
+        try:
+            return self.fetch_segment_now(url)
+        finally:
+            with self.seg_lock:
+                self.inflight.pop(url, None)
+            ev.set()
+
+    def fetch_segment_now(self, url):
+        t0 = time.time()
+        raw = self._download(url)
+        t1 = time.time()
+        ts = unwrap_segment(raw)
+        self.log('[proxy] segment %d B download %.2fs, unwrap %.3fs' % (len(raw), t1 - t0, time.time() - t1))
+        with self.seg_lock:
+            self.seg_cache[url] = ts
+            while len(self.seg_cache) > SEGMENT_CACHE:
+                self.seg_cache.popitem(last=False)
+        return ts
+
+    def prefetch(self, urls):
+        for url in urls:
+            with self.seg_lock:
+                if url in self.seg_cache or url in self.inflight:
+                    continue
+            th = threading.Thread(target=self._prefetch_one, args=(url,))
+            th.daemon = True
+            th.start()
+
+    def _prefetch_one(self, url):
+        try:
+            self.fetch_segment(url)
+        except Exception as e:
+            self.log('[proxy] prefetch failed: %s' % e)
+
     # -- playlist rewriting
     def rewrite(self, text, playlist_url, base):
         text = unseal_playlist(text, self.k)
         clean_url = re.sub(r'([?&])t=[^&]*&?', r'\1', playlist_url).rstrip('?&')
         out = []
+        segments = []
         next_is_playlist = False
 
         def attr(m):
@@ -403,7 +503,11 @@ class Stream(object):
             uri = urljoin(clean_url, s)
             is_pl = next_is_playlist or urlparse(uri).path.endswith('.m3u8')
             out.append(self.local(base, 'pl' if is_pl else 'seg', uri))
+            if not is_pl:
+                segments.append(uri)
             next_is_playlist = False
+        if segments:
+            self.prefetch(segments[-PREFETCH:])
         return '\n'.join(out) + '\n'
 
     @staticmethod
@@ -444,15 +548,17 @@ def _make_handler(stream):
                 route, uri = m.group(1), b64url_decode(m.group(2)).decode('utf-8')
                 if route == 'pl':
                     return self._playlist(uri, base)
-                r = stream.get(uri)
-                if r.status_code != 200:
-                    stream.log('[proxy] %s upstream %s for %s' % (route, r.status_code, uri))
-                    return self._send(502, ('upstream %s' % r.status_code).encode())
                 if route == 'key':
+                    r = stream.get(uri)
+                    if r.status_code != 200:
+                        stream.log('[proxy] key upstream %s for %s' % (r.status_code, uri))
+                        return self._send(502, ('upstream %s' % r.status_code).encode())
                     return self._send(200, r.content, 'application/octet-stream')
-                t0 = time.time()
-                ts = unwrap_segment(r.content)
-                stream.log('[proxy] segment %d -> %d bytes in %.3fs' % (len(r.content), len(ts), time.time() - t0))
+                try:
+                    ts = stream.fetch_segment(uri)
+                except IOError as e:
+                    stream.log('[proxy] segment failed %s: %s' % (uri, e))
+                    return self._send(502, str(e).encode())
                 return self._send(200, ts, 'video/mp2t')
             except (BrokenPipeError, ConnectionResetError):
                 pass
